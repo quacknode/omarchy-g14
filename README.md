@@ -1,4 +1,4 @@
-Lightweight toolbar plugin for fan curves, power limits, and charge control on the ASUS ROG Zephyrus G14.
+Lightweight toolbar plugin for fan curves, power limits, charge control, and slash lighting on the ASUS ROG Zephyrus G14.
 
 Needs [asusctl](https://gitlab.com/asus-linux/asusctl). Written for the GA403, which has CPU, GPU, and mid fans.
 

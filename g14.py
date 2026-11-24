@@ -169,6 +169,98 @@ def read_leds():
     return {"0": "off", "1": "low", "2": "med", "3": "high"}.get(raw, "med")
 
 
+SLASH_MODES = (
+    "Static",
+    "Bounce",
+    "Slash",
+    "Loading",
+    "BitStream",
+    "Transmission",
+    "Flow",
+    "Flux",
+    "Phantom",
+    "Spectrum",
+    "Hazard",
+    "Interfacing",
+    "Ramp",
+    "GameOver",
+    "Start",
+    "Buzzer",
+)
+
+SLASH_SHOW = {
+    "boot": ("-B", "showOnBoot"),
+    "shutdown": ("-S", "showOnShutdown"),
+    "sleep": ("-s", "showOnSleep"),
+    "battery": ("-b", "showOnBattery"),
+    "warning": ("-w", "showBatteryWarning"),
+}
+
+
+def parse_slash(text):
+    state = {
+        "enabled": False,
+        "brightness": 0,
+        "interval": 0,
+        "mode": "Bounce",
+        "modes": list(SLASH_MODES),
+        "showOnBoot": True,
+        "showOnShutdown": True,
+        "showOnSleep": True,
+        "showOnBattery": True,
+        "showBatteryWarning": True,
+    }
+    for line in (text or "").splitlines():
+        key, _, value = line.partition(":")
+        key = key.strip().lower()
+        value = value.strip()
+        if not key or not value:
+            continue
+        if key == "slash led":
+            state["enabled"] = value.lower() == "enabled"
+        elif key == "brightness":
+            state["brightness"] = max(0, min(255, int(value)))
+        elif key == "interval":
+            state["interval"] = max(0, min(5, int(value)))
+        elif key == "mode":
+            state["mode"] = value
+        elif key == "show on boot":
+            state["showOnBoot"] = value.lower() == "true"
+        elif key == "show on shutdown":
+            state["showOnShutdown"] = value.lower() == "true"
+        elif key == "show on sleep":
+            state["showOnSleep"] = value.lower() == "true"
+        elif key == "show on battery":
+            state["showOnBattery"] = value.lower() == "true"
+        elif key == "show battery warning":
+            state["showBatteryWarning"] = value.lower() == "true"
+    return state
+
+
+def read_slash():
+    try:
+        modes = clean(run_ok(["asusctl", "slash", "list"]))
+        state = parse_slash(run_ok(["asusctl", "slash", "get"]))
+        if modes:
+            state["modes"] = modes
+        state["available"] = True
+        return state
+    except (CmdError, ValueError):
+        return {
+            "enabled": False,
+            "brightness": 0,
+            "interval": 0,
+            "mode": "Bounce",
+            "modes": list(SLASH_MODES),
+            "showOnBoot": False,
+            "showOnShutdown": False,
+            "showOnSleep": False,
+            "showOnBattery": False,
+            "showBatteryWarning": False,
+            "available": False,
+        }
+
+
 def read_text(path, default=""):
     try:
         with open(path) as handle:
@@ -205,6 +297,7 @@ def build_snapshot():
         "limits": {key: limit_block(armoury, attr) for key, attr in ATTRS.items()},
         "charge": read_charge(),
         "leds": read_leds(),
+        "slash": read_slash(),
         "boost": 1 if read_text("/sys/devices/system/cpu/cpufreq/boost", "1") == "1" else 0,
         "gpuMode": gpu_mode(armoury),
         "reboot": read_text("/sys/devices/virtual/firmware-attributes/asus-armoury/pending_reboot", "0") == "1",
@@ -411,6 +504,59 @@ def cmd_leds(level):
     run_ok(["asusctl", "leds", "set", level])
 
 
+def flag_bool(value):
+    text = str(value).lower()
+    if text in ("1", "true", "on", "yes"):
+        return True
+    if text in ("0", "false", "off", "no"):
+        return False
+    raise CmdError("say true or false")
+
+
+def cmd_slash(args):
+    if not args:
+        raise CmdError("slash needs an action")
+    action = args[0].lower()
+    if action in ("on", "enable", "true", "1"):
+        run_ok(["asusctl", "slash", "set", "--enable"])
+        return
+    if action in ("off", "disable", "false", "0"):
+        run_ok(["asusctl", "slash", "set", "--disable"])
+        return
+    if action == "brightness" and len(args) == 2:
+        value = int(args[1])
+        if value < 0 or value > 255:
+            raise CmdError("slash brightness is 0 to 255")
+        run_ok(["asusctl", "slash", "set", "-l", str(value)])
+        return
+    if action == "interval" and len(args) == 2:
+        value = int(args[1])
+        if value < 0 or value > 5:
+            raise CmdError("slash interval is 0 to 5")
+        run_ok(["asusctl", "slash", "set", "--interval", str(value)])
+        return
+    if action == "mode" and len(args) == 2:
+        mode = args[1]
+        known = {name.lower(): name for name in SLASH_MODES}
+        try:
+            listed = {name.lower(): name for name in clean(run_ok(["asusctl", "slash", "list"]))}
+            known.update(listed)
+        except CmdError:
+            pass
+        canon_mode = known.get(mode.lower())
+        if not canon_mode:
+            raise CmdError("unknown slash mode")
+        run_ok(["asusctl", "slash", "set", "--mode", canon_mode])
+        return
+    if action == "show" and len(args) == 3:
+        flag = SLASH_SHOW.get(args[1].lower())
+        if not flag:
+            raise CmdError("show target is boot, shutdown, sleep, battery, or warning")
+        run_ok(["asusctl", "slash", "set", flag[0], "true" if flag_bool(args[2]) else "false"])
+        return
+    raise CmdError("slash action is on, off, brightness, interval, mode, or show")
+
+
 def cmd_boost(value):
     bit = "1" if str(value) in ("1", "true", "on") else "0"
     path = "/sys/devices/system/cpu/cpufreq/boost"
@@ -424,7 +570,7 @@ def cmd_boost(value):
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
-        print("usage: g14.py snapshot|use|remember|apply|enable|default|limits|battery|leds|boost|gpu|autostart|boot")
+        print("usage: g14.py snapshot|use|remember|apply|enable|default|limits|battery|leds|slash|boost|gpu|autostart|boot")
         return
     cmd = args[0]
     if cmd == "snapshot":
@@ -447,6 +593,8 @@ def main():
         cmd_battery(args[1])
     elif cmd == "leds" and len(args) == 2:
         cmd_leds(args[1])
+    elif cmd == "slash" and len(args) >= 2:
+        cmd_slash(args[1:])
     elif cmd == "boost" and len(args) == 2:
         cmd_boost(args[1])
     elif cmd == "gpu" and len(args) == 2:

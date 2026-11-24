@@ -35,6 +35,11 @@ Panel {
   property var curveEnabled: ({ cpu: false, gpu: false, mid: false })
   property var limits: ({})
   property var rpms: [0, 0, 0]
+  property var slashModes: [
+    "Static", "Bounce", "Slash", "Loading", "BitStream", "Transmission",
+    "Flow", "Flux", "Phantom", "Spectrum", "Hazard", "Interfacing",
+    "Ramp", "GameOver", "Start", "Buzzer"
+  ]
   property var pending: null
   property int cpu: 0
   property int igpu: 0
@@ -42,6 +47,16 @@ Panel {
   property int boost: 1
   property int ac: 1
   property int charge: 80
+  property int slashBrightness: 255
+  property int slashInterval: 0
+  property string slashMode: "Bounce"
+  property bool slashOn: true
+  property bool slashAvailable: true
+  property bool slashOnBoot: true
+  property bool slashOnShutdown: true
+  property bool slashOnSleep: true
+  property bool slashOnBattery: true
+  property bool slashBatteryWarning: true
   property bool reboot: false
   property bool loaded: false
   property bool autostart: true
@@ -205,6 +220,20 @@ Panel {
     if (msg.limits) limits = msg.limits
     if (msg.charge !== undefined) charge = Number(msg.charge)
     if (msg.leds) leds = String(msg.leds)
+    if (msg.slash) {
+      var slash = msg.slash
+      slashAvailable = slash.available !== false
+      if (slash.enabled !== undefined) slashOn = !!slash.enabled
+      if (slash.brightness !== undefined) slashBrightness = Number(slash.brightness)
+      if (slash.interval !== undefined) slashInterval = Number(slash.interval)
+      if (slash.mode) slashMode = String(slash.mode)
+      if (slash.modes && slash.modes.length) slashModes = slash.modes
+      if (slash.showOnBoot !== undefined) slashOnBoot = !!slash.showOnBoot
+      if (slash.showOnShutdown !== undefined) slashOnShutdown = !!slash.showOnShutdown
+      if (slash.showOnSleep !== undefined) slashOnSleep = !!slash.showOnSleep
+      if (slash.showOnBattery !== undefined) slashOnBattery = !!slash.showOnBattery
+      if (slash.showBatteryWarning !== undefined) slashBatteryWarning = !!slash.showBatteryWarning
+    }
     if (msg.boost !== undefined) boost = Number(msg.boost) ? 1 : 0
     if (msg.gpuMode) gpuMode = String(msg.gpuMode)
     reboot = msg.reboot === true
@@ -662,6 +691,120 @@ Panel {
                   selected: modelData.key === root.leds
                   onClicked: root.run(["leds", modelData.key])
                 }
+              }
+            }
+
+            Column {
+              width: parent.width
+              spacing: Style.space(8)
+              visible: root.slashAvailable
+
+              Text {
+                text: "Slash"
+                color: root.faint
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+
+              Toggle {
+                width: parent.width
+                label: "Slash light"
+                description: "The LED bar on the lid."
+                checked: root.slashOn
+                foreground: root.ink
+                onClicked: root.run(["slash", root.slashOn ? "off" : "on"])
+              }
+
+              PowerLimit {
+                width: parent.width
+                title: "Slash brightness"
+                unit: ""
+                from: 0
+                to: 255
+                number: root.slashBrightness
+                onCommit: function(v) { root.run(["slash", "brightness", String(v)]) }
+              }
+
+              PowerLimit {
+                width: parent.width
+                title: "Slash speed"
+                unit: ""
+                from: 0
+                to: 5
+                number: root.slashInterval
+                onCommit: function(v) { root.run(["slash", "interval", String(v)]) }
+              }
+
+              Text {
+                text: "Animation"
+                color: root.faint
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+              }
+
+              Grid {
+                id: slashModeGrid
+                readonly property real slot: Math.max(1, (width - spacing * 3) / 4)
+                width: parent.width
+                columns: 4
+                rowSpacing: Style.space(6)
+                columnSpacing: Style.space(6)
+                Repeater {
+                  model: root.slashModes
+                  delegate: Button {
+                    required property string modelData
+                    width: slashModeGrid.slot
+                    text: modelData
+                    fontSize: Style.font.caption
+                    horizontalPadding: Style.space(4)
+                    verticalPadding: Style.space(3)
+                    selected: modelData === root.slashMode
+                    onClicked: root.run(["slash", "mode", modelData])
+                  }
+                }
+              }
+
+              Toggle {
+                width: parent.width
+                label: "On battery"
+                description: "Keep the slash lit when unplugged."
+                checked: root.slashOnBattery
+                foreground: root.ink
+                onClicked: root.run(["slash", "show", "battery", root.slashOnBattery ? "false" : "true"])
+              }
+
+              Toggle {
+                width: parent.width
+                label: "On sleep"
+                description: "Animate while the lid is closed for sleep."
+                checked: root.slashOnSleep
+                foreground: root.ink
+                onClicked: root.run(["slash", "show", "sleep", root.slashOnSleep ? "false" : "true"])
+              }
+
+              Toggle {
+                width: parent.width
+                label: "On boot"
+                checked: root.slashOnBoot
+                foreground: root.ink
+                onClicked: root.run(["slash", "show", "boot", root.slashOnBoot ? "false" : "true"])
+              }
+
+              Toggle {
+                width: parent.width
+                label: "On shutdown"
+                checked: root.slashOnShutdown
+                foreground: root.ink
+                onClicked: root.run(["slash", "show", "shutdown", root.slashOnShutdown ? "false" : "true"])
+              }
+
+              Toggle {
+                width: parent.width
+                label: "Low battery warning"
+                description: "Flash when the battery is nearly empty."
+                checked: root.slashBatteryWarning
+                foreground: root.ink
+                onClicked: root.run(["slash", "show", "warning", root.slashBatteryWarning ? "false" : "true"])
               }
             }
 
