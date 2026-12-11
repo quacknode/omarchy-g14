@@ -1,8 +1,14 @@
-Lightweight toolbar plugin for fan curves, power limits, charge control, and slash lighting on the ASUS ROG Zephyrus G14.
+Lightweight toolbar plugin for fan curves, live battery wattage, power limits, charge control, and slash lighting on the ASUS ROG Zephyrus G14.
 
 Needs [asusctl](https://gitlab.com/asus-linux/asusctl). Written for the GA403, which has CPU, GPU, and mid fans.
 
-Matches to your system's theme and provides the same functionality as G-helper.
+Matches your system theme. The panel shows discharge/charge watts like G-Helper.
+
+**Silent on AC** stays your quiet day-to-day profile (fans can still ramp when gaming heats up). **Battery mode** auto-applies on unplug: Quiet fans, coding-friendly PPT (30/40/50), boost off, lights down, 60 Hz — without rewriting Silent’s AC limits. Plug back in to return to Silent at 120 Hz. The Battery mode button turns that mode on or off.
+
+**Charge to 100% once** charges past the saved limit for a single charge, then leaves that limit in place.
+
+The first CPU-boost toggle may ask for a password once; that installs `/etc/udev/rules.d/99-g14-sysfs.rules` so boost stays writable afterward. Eco GPU mode still needs a reboot for best battery life.
 
 ## Install
 

@@ -10,6 +10,15 @@ import time
 ROOT = os.path.dirname(os.path.abspath(__file__))
 PRESETS = os.path.join(ROOT, "presets.json")
 AUTOSTART = os.path.expanduser("~/.config/autostart/g14.desktop")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "g14")
+POWER_MODE_FILE = os.path.join(STATE_DIR, "power-mode")
+LAPTOP_REFRESH_MODES = (60, 120)
+# Silent on AC: quiet desk work, fans may still ramp when gaming heats the machine.
+QUIET_GAMING_LIMITS = (("spl", 33), ("sppt", 35), ("fppt", 65), ("tgp", 64), ("gboost", 24))
+# Battery auto-mode: preservative but fine for coding (bursts), not a hard crawl.
+BATTERY_LIMITS = (("spl", 30), ("sppt", 40), ("fppt", 50), ("tgp", 55), ("gboost", 5))
+BATTERY_PRESET = "Battery"
+USER_UNIT_DIR = os.path.expanduser("~/.config/systemd/user")
 
 
 def autostart_entry():
@@ -60,10 +69,20 @@ def clean(text):
 
 def run_ok(args):
     code, out, err = run(args)
-    if code != 0:
+    text = "\n".join(part for part in (out, err) if part)
+    # asusctl often exits 0 while still printing Error: on dbus failures
+    if code != 0 or re.search(r"(?m)^Error:", text):
         lines = clean(err) or clean(out)
-        raise CmdError(lines[-1] if lines else "command failed")
+        detail = next((line for line in lines if line.startswith("Error:")), None)
+        raise CmdError(detail or (lines[-1] if lines else "command failed"))
     return out
+
+
+def ensure_tuning():
+    code, out, err = run(["asusctl", "profile", "tuning"])
+    text = f"{out}\n{err}".lower()
+    if "false" in text or "disabled" in text:
+        run_ok(["asusctl", "profile", "tuning", "true"])
 
 
 def canon(name):
@@ -284,6 +303,7 @@ def gpu_mode(armoury):
 
 
 def build_snapshot():
+    ensure_quiet_gaming_preset()
     active, ac, battery = read_profiles()
     armoury_text = run_ok(["asusctl", "armoury", "list"])
     armoury = parse_armoury(armoury_text)
@@ -302,6 +322,7 @@ def build_snapshot():
         "gpuMode": gpu_mode(armoury),
         "reboot": read_text("/sys/devices/virtual/firmware-attributes/asus-armoury/pending_reboot", "0") == "1",
         "autostart": autostart_on(),
+        "powerMode": power_mode(),
     }
 
 
@@ -331,6 +352,75 @@ def save_presets(data):
     os.replace(tmp, PRESETS)
 
 
+def power_mode():
+    return read_text(POWER_MODE_FILE, "normal") or "normal"
+
+
+def set_power_mode(mode):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = POWER_MODE_FILE + ".tmp"
+    with open(tmp, "w") as handle:
+        handle.write(mode)
+    os.replace(tmp, POWER_MODE_FILE)
+
+
+def ensure_quiet_gaming_preset():
+    """Keep Silent's AC PPT as before; battery limits live under Battery only."""
+    presets = load_presets()
+    changed = False
+    gaming_vals = {key: value for key, value in QUIET_GAMING_LIMITS}
+    battery_vals = {key: value for key, value in BATTERY_LIMITS}
+    quiet = presets.get("Quiet")
+    if not isinstance(quiet, dict) or not quiet:
+        presets["Quiet"] = dict(gaming_vals)
+        changed = True
+    battery = presets.get(BATTERY_PRESET)
+    if not isinstance(battery, dict) or not battery:
+        presets[BATTERY_PRESET] = dict(battery_vals)
+        changed = True
+    elif any(int(battery.get(key, -1)) != battery_vals[key] for key, _ in BATTERY_LIMITS):
+        # Refresh shipped coding-friendly defaults only when the old aggressive set is present.
+        if int(battery.get("spl", -1)) <= 25 and int(battery.get("fppt", -1)) <= 35:
+            presets[BATTERY_PRESET] = dict(battery_vals)
+            changed = True
+    if changed:
+        save_presets(presets)
+    return changed
+
+
+def install_power_watcher():
+    os.makedirs(USER_UNIT_DIR, exist_ok=True)
+    service_src = os.path.join(ROOT, "g14-power.service")
+    path_src = os.path.join(ROOT, "g14-power.path")
+    service_dst = os.path.join(USER_UNIT_DIR, "g14-power.service")
+    path_dst = os.path.join(USER_UNIT_DIR, "g14-power.path")
+    exe = os.path.join(ROOT, "g14.py")
+    service = (
+        "[Unit]\n"
+        "Description=G14 apply AC or battery power mode\n"
+        "After=graphical-session.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=oneshot\n"
+        f"ExecStart=/usr/bin/python3 {exe} power-source auto\n"
+    )
+    with open(service_dst, "w") as handle:
+        handle.write(service)
+    with open(path_src) as handle:
+        path_body = handle.read()
+    with open(path_dst, "w") as handle:
+        handle.write(path_body)
+    run(["systemctl", "--user", "daemon-reload"])
+    run(["systemctl", "--user", "enable", "--now", "g14-power.path"])
+
+
+def soft(fn, notes, *args):
+    try:
+        fn(*args)
+    except (CmdError, OSError) as exc:
+        notes.append(str(exc))
+
+
 def apply_preset(profile):
     saved = load_presets().get(profile)
     if not isinstance(saved, dict) or not saved:
@@ -358,6 +448,7 @@ def set_attr(key, value):
 
 
 def apply_limits(pairs, profile, remember=True):
+    ensure_tuning()
     current = current_limits()
     ranges = current.get("_ranges", {})
     wanted = {}
@@ -383,7 +474,16 @@ def apply_limits(pairs, profile, remember=True):
     raised = [key for key in order_up if key in wanted and wanted[key] > current.get(key, wanted[key])]
     lowered = [key for key in order_down if key in wanted and wanted[key] < current.get(key, wanted[key])]
     for key in raised + lowered:
-        set_attr(key, wanted[key])
+        info = ranges.get(key, {})
+        # On battery the dGPU limits can report a locked 0..0 range and reject writes.
+        if key in ("tgp", "gboost", "gtemp") and "max" in info and "min" in info and int(info["max"]) <= int(info["min"]):
+            continue
+        try:
+            set_attr(key, wanted[key])
+        except CmdError:
+            if key in ("tgp", "gboost", "gtemp"):
+                continue
+            raise
 
     if remember:
         presets = load_presets()
@@ -438,8 +538,10 @@ def cmd_boot():
     last = None
     for _ in range(5):
         try:
+            ensure_quiet_gaming_preset()
+            install_power_watcher()
+            cmd_power_source("auto")
             active, _, _ = read_profiles()
-            apply_preset(active)
             if profile_enabled(active):
                 run_ok(["asusctl", "fan-curve", "--mod-profile", active, "--enable-fan-curves", "true"])
             return
@@ -466,7 +568,13 @@ def cmd_use(profile):
     profile = canon(profile)
     run_ok(["asusctl", "profile", "set", profile])
     run_ok(["asusctl", "profile", "set", "-a" if on_ac() else "-b", profile])
+    if not on_ac() and profile == "Quiet":
+        apply_preset(BATTERY_PRESET)
+        set_power_mode("battery")
+        return
     apply_preset(profile)
+    if power_mode() == "battery":
+        set_power_mode("normal")
 
 
 def cmd_remember(which, profile):
@@ -495,6 +603,10 @@ def cmd_battery(limit):
     if limit < 20 or limit > 100:
         raise CmdError("charge limit is 20 to 100")
     run_ok(["asusctl", "battery", "limit", str(limit)])
+
+
+def cmd_battery_oneshot():
+    run_ok(["asusctl", "battery", "oneshot"])
 
 
 def cmd_leds(level):
@@ -557,25 +669,179 @@ def cmd_slash(args):
     raise CmdError("slash action is on, off, brightness, interval, mode, or show")
 
 
+def install_boost_perms():
+    helper = os.path.join(ROOT, "g14-install-perms.sh")
+    code, out, err = run(["pkexec", helper])
+    if code != 0:
+        lines = clean(err) or clean(out)
+        raise CmdError(lines[-1] if lines else "could not install boost permissions")
+
+
+def write_boost(bit):
+    path = "/sys/devices/system/cpu/cpufreq/boost"
+    with open(path, "w") as handle:
+        handle.write(bit)
+
+
 def cmd_boost(value):
     bit = "1" if str(value) in ("1", "true", "on") else "0"
-    path = "/sys/devices/system/cpu/cpufreq/boost"
     try:
-        with open(path, "w") as handle:
-            handle.write(bit)
+        write_boost(bit)
+        return
+    except OSError:
+        pass
+    install_boost_perms()
+    try:
+        write_boost(bit)
     except OSError as exc:
         raise CmdError(str(exc)) from exc
+
+
+def laptop_monitor():
+    code, out, err = run(["hyprctl", "-j", "monitors"])
+    if code != 0:
+        raise CmdError(clean(err)[-1] if clean(err) else "hyprctl monitors failed")
+    try:
+        monitors = json.loads(out)
+    except json.JSONDecodeError as exc:
+        raise CmdError("could not read monitors") from exc
+    for monitor in monitors:
+        name = str(monitor.get("name") or "")
+        if name.startswith("eDP-"):
+            return monitor
+    raise CmdError("laptop panel not found")
+
+
+def persist_laptop_refresh(width, height, rate):
+    path = os.path.expanduser("~/.config/hypr/hyprmoncfg-monitors.lua")
+    if not os.path.isfile(path):
+        return
+    try:
+        with open(path) as handle:
+            text = handle.read()
+    except OSError:
+        return
+    pattern = re.compile(
+        rf'(output\s*=\s*"desc:Samsung Display Corp\.[^"]*"\s*,\s*\n\s*mode\s*=\s*")'
+        rf"\d+x\d+@\d+(?:\.\d+)?"
+        rf'(")',
+        re.M,
+    )
+    replacement = rf"\g<1>{width}x{height}@{rate:.2f}\2"
+    updated, count = pattern.subn(replacement, text, count=1)
+    if count != 1:
+        return
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w") as handle:
+            handle.write(updated)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+
+
+def cmd_refresh(rate):
+    rate = int(rate)
+    if rate not in LAPTOP_REFRESH_MODES:
+        raise CmdError("refresh is 60 or 120")
+    monitor = laptop_monitor()
+    name = monitor["name"]
+    width = int(monitor["width"])
+    height = int(monitor["height"])
+    x = int(monitor["x"])
+    y = int(monitor["y"])
+    scale = monitor.get("scale", 1)
+    vrr = 1 if monitor.get("vrr") else 0
+    sdr_min = monitor.get("sdrMinLuminance", 0.2)
+    sdr_max = monitor.get("sdrMaxLuminance", 80)
+    # Glacier/Omarchy uses Hyprland's Lua config path; keyword monitors are rejected.
+    lua = (
+        "hl.monitor({"
+        f' output = "{name}",'
+        f' mode = "{width}x{height}@{rate:.2f}",'
+        f' position = "{x}x{y}",'
+        f" scale = {scale},"
+        f" vrr = {vrr},"
+        f" sdr_min_luminance = {sdr_min},"
+        f" sdr_max_luminance = {sdr_max},"
+        " })"
+    )
+    run_ok(["hyprctl", "eval", lua])
+    persist_laptop_refresh(width, height, rate)
+
+
+def cmd_brightness(percent):
+    percent = max(1, min(100, int(percent)))
+    code, out, err = run(["brightnessctl", "-d", "amdgpu_bl2", "set", f"{percent}%"])
+    if code != 0:
+        code, out, err = run(["brightnessctl", "set", f"{percent}%"])
+    if code != 0:
+        lines = clean(err) or clean(out)
+        raise CmdError(lines[-1] if lines else "brightnessctl failed")
+
+
+def battery_limit_pairs():
+    saved = load_presets().get(BATTERY_PRESET)
+    if isinstance(saved, dict) and saved:
+        pairs = [(key, saved[key]) for key in ATTRS if key in saved]
+        if pairs:
+            return pairs
+    return list(BATTERY_LIMITS)
+
+
+def cmd_power_source(which):
+    """Auto Silent-on-AC / Battery-on-DC. Preservative battery; Quiet PPT untouched."""
+    ensure_quiet_gaming_preset()
+    notes = []
+    mode = which.lower()
+    if mode == "auto":
+        mode = "ac" if on_ac() else "battery"
+    if mode not in ("ac", "battery", "off"):
+        raise CmdError("power-source is auto, ac, battery, or off")
+
+    # Always prefer Quiet fans for both desk work and battery coding.
+    run_ok(["asusctl", "profile", "set", "Quiet"])
+    if mode != "off":
+        run_ok(["asusctl", "profile", "set", "-a" if mode == "ac" else "-b", "Quiet"])
+
+    if mode == "battery":
+        apply_limits(battery_limit_pairs(), BATTERY_PRESET, remember=True)
+        set_power_mode("battery")
+        soft(cmd_boost, notes, 0)
+        soft(cmd_leds, notes, "off")
+        soft(cmd_slash, notes, ["off"])
+        soft(cmd_slash, notes, ["show", "battery", "false"])
+        soft(cmd_refresh, notes, 60)
+    else:
+        apply_preset("Quiet")
+        set_power_mode("normal")
+        soft(cmd_boost, notes, 1)
+        soft(cmd_refresh, notes, 120)
+
+    return ""
+
+
+def cmd_optimize():
+    # Manual kick of the same preservative battery mode (also used by the AC watcher).
+    return cmd_power_source("battery")
 
 
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
-        print("usage: g14.py snapshot|use|remember|apply|enable|default|limits|battery|leds|slash|boost|gpu|autostart|boot")
+        print(
+            "usage: g14.py snapshot|use|remember|apply|enable|default|limits|"
+            "battery|battery-oneshot|leds|slash|boost|gpu|refresh|brightness|power-source|optimize|autostart|boot"
+        )
         return
     cmd = args[0]
     if cmd == "snapshot":
         emit()
         return
+    note = None
     if cmd == "use" and len(args) == 2:
         cmd_use(args[1])
     elif cmd == "remember" and len(args) == 3:
@@ -591,6 +857,8 @@ def main():
         apply_limits(pairs, canon(args[1]))
     elif cmd == "battery" and len(args) == 2:
         cmd_battery(args[1])
+    elif cmd == "battery-oneshot" and len(args) == 1:
+        cmd_battery_oneshot()
     elif cmd == "leds" and len(args) == 2:
         cmd_leds(args[1])
     elif cmd == "slash" and len(args) >= 2:
@@ -599,15 +867,23 @@ def main():
         cmd_boost(args[1])
     elif cmd == "gpu" and len(args) == 2:
         cmd_gpu(args[1])
+        note = "GPU mode is stored for the next boot."
+    elif cmd == "refresh" and len(args) == 2:
+        cmd_refresh(args[1])
+    elif cmd == "brightness" and len(args) == 2:
+        cmd_brightness(args[1])
+    elif cmd == "power-source" and len(args) == 2:
+        note = cmd_power_source(args[1])
+    elif cmd == "optimize" and len(args) == 1:
+        note = cmd_optimize()
     elif cmd == "autostart" and len(args) == 2:
         cmd_autostart(args[1])
+        if str(args[1]).lower() in ("1", "true", "on", "yes"):
+            install_power_watcher()
     elif cmd == "boot" and len(args) == 1:
         cmd_boot()
     else:
         raise CmdError("unknown command")
-    note = None
-    if cmd == "gpu":
-        note = "GPU mode is stored for the next boot."
     emit({"note": note} if note else None)
 
 

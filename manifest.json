@@ -2,17 +2,17 @@
   "schemaVersion": 1,
   "id": "io.github.quacknode.g14",
   "name": "G14",
-  "version": "1.0.0",
+  "version": "1.2.0",
   "author": "Harry Callard",
   "license": "MIT",
-  "description": "Fan curves, power limits, charge control, and slash lighting for the ROG Zephyrus G14.",
+  "description": "Fan curves, battery wattage, power limits, charge control, and slash lighting for the ROG Zephyrus G14.",
   "kinds": ["bar-widget"],
   "entryPoints": {
     "barWidget": "Panel.qml"
   },
   "barWidget": {
     "displayName": "G14",
-    "description": "Fan curves, power limits, charge, and slash lighting",
+    "description": "Fan curves, battery drain watts, power limits, and slash lighting",
     "category": "System",
     "defaultSection": "right",
     "allowMultiple": false

@@ -47,6 +47,13 @@ Panel {
   property int boost: 1
   property int ac: 1
   property int charge: 80
+  property int capacity: 0
+  property int refresh: 0
+  property int brightness: -1
+  property real watts: -1
+  property real avgWatts: -1
+  property string batStatus: ""
+  property string dgpu: "unknown"
   property int slashBrightness: 255
   property int slashInterval: 0
   property string slashMode: "Bounce"
@@ -60,6 +67,8 @@ Panel {
   property bool reboot: false
   property bool loaded: false
   property bool autostart: true
+  property bool acKnown: false
+  property string powerMode: "normal"
 
   function fileOf(name) {
     var base = Qt.resolvedUrl(name).toString()
@@ -126,6 +135,23 @@ Panel {
     return name || "—"
   }
 
+  function powerLabel() {
+    var value = avgWatts >= 0 ? avgWatts : watts
+    if (value < 0) return "—"
+    var text = value.toFixed(1) + " W"
+    if (batStatus === "Discharging" || batStatus === "Not charging") return text + " ↓"
+    if (batStatus === "Charging") return text + " ↑"
+    return text
+  }
+
+  function dgpuLabel() {
+    if (gpuMode === "eco") return "Eco (off after reboot)"
+    if (dgpu === "active") return "Awake"
+    if (dgpu === "suspended") return "Asleep"
+    if (dgpu === "off") return "Off"
+    return dgpu || "—"
+  }
+
   function use(mode) {
     if (!mode || (mode === profile && mode === liveProfile)) return
     liveProfile = mode
@@ -182,7 +208,18 @@ Panel {
     gpuTemp = msg.gpu === null || msg.gpu === undefined ? -1 : Number(msg.gpu)
     if (msg.fans && msg.fans.length === 3) rpms = msg.fans
     boost = Number(msg.boost) ? 1 : 0
-    ac = Number(msg.ac) ? 1 : 0
+    var nextAc = Number(msg.ac) ? 1 : 0
+    if (acKnown && nextAc !== ac && !actionProc.running)
+      run(["power-source", nextAc === 1 ? "ac" : "battery"])
+    ac = nextAc
+    acKnown = true
+    if (msg.capacity !== undefined) capacity = Number(msg.capacity) || 0
+    if (msg.batStatus) batStatus = String(msg.batStatus)
+    watts = msg.watts === null || msg.watts === undefined ? -1 : Number(msg.watts)
+    avgWatts = msg.avgWatts === null || msg.avgWatts === undefined ? -1 : Number(msg.avgWatts)
+    if (msg.dgpu) dgpu = String(msg.dgpu)
+    refresh = msg.refresh === null || msg.refresh === undefined ? 0 : Number(msg.refresh)
+    brightness = msg.brightness === null || msg.brightness === undefined ? -1 : Number(msg.brightness)
     if (msg.profile) liveProfile = msg.profile
     if (loaded && msg.profile && msg.profile !== profile && !actionProc.running && !pending)
       run(["snapshot"])
@@ -236,6 +273,7 @@ Panel {
     }
     if (msg.boost !== undefined) boost = Number(msg.boost) ? 1 : 0
     if (msg.gpuMode) gpuMode = String(msg.gpuMode)
+    if (msg.powerMode) powerMode = String(msg.powerMode)
     reboot = msg.reboot === true
     if (msg.autostart !== undefined) autostart = msg.autostart === true
     var block = msg.curves ? msg.curves[profile] : null
@@ -296,6 +334,7 @@ Panel {
     slotSize: Style.bar.iconSlot
     fontSize: Style.bar.iconFont
     tooltipText: "G14  " + (root.liveProfile ? root.modeName(root.liveProfile) : "…")
+      + "  ·  " + root.powerLabel()
       + "  ·  " + root.cpu + "°  ·  "
       + root.rpms[0] + " / " + root.rpms[1] + " / " + root.rpms[2]
     onPressed: root.toggle()
@@ -334,17 +373,34 @@ Panel {
       }
     }
 
-    PanelSlider {
+    Item {
       width: limit.width
-      bar: root.bar
-      minimum: limit.from
-      maximum: Math.max(limit.from + 1, limit.to)
-      step: 1
-      integer: true
-      value: limit.number
-      onReleased: function(v) {
-        var next = Math.round(v)
-        if (next !== limit.number) limit.commit(next)
+      height: limitSlider.implicitHeight
+
+      PanelSlider {
+        id: limitSlider
+        anchors.fill: parent
+        bar: root.bar
+        minimum: limit.from
+        maximum: Math.max(limit.from + 1, limit.to)
+        step: 1
+        integer: true
+        value: limit.number
+        onReleased: function(v) {
+          var next = Math.round(v)
+          if (next !== limit.number) limit.commit(next)
+        }
+      }
+
+      MouseArea {
+        anchors.fill: parent
+        acceptedButtons: Qt.NoButton
+        onWheel: function(wheel) {
+          var delta = wheel.pixelDelta.y !== 0 ? wheel.pixelDelta.y : wheel.angleDelta.y / 2
+          var maxY = Math.max(0, flick.contentHeight - flick.height)
+          flick.contentY = Math.max(0, Math.min(maxY, flick.contentY - delta))
+          wheel.accepted = true
+        }
       }
     }
   }
@@ -376,7 +432,7 @@ Panel {
 
         Column {
           id: column
-          width: flick.width
+          width: flick.width - (scrollTrack.visible ? scrollTrack.width + Style.space(4) : 0)
           spacing: Style.space(12)
 
           Column {
@@ -411,6 +467,42 @@ Panel {
               font.family: Style.font.family
               font.pixelSize: Style.font.caption
             }
+            Item {
+              width: parent.width
+              height: Math.max(powerTitle.implicitHeight, powerValue.implicitHeight)
+              Text {
+                id: powerTitle
+                anchors.left: parent.left
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.ac === 1
+                  ? ("Battery  " + root.capacity + "%  ·  AC")
+                  : ("Battery  " + root.capacity + "%")
+                color: root.ink
+                font.family: Style.font.family
+                font.pixelSize: Style.font.caption
+                font.bold: true
+              }
+              Text {
+                id: powerValue
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.powerLabel()
+                color: root.ink
+                font.family: Style.font.family
+                font.pixelSize: Style.font.subtitle
+                font.bold: true
+              }
+            }
+            Text {
+              width: parent.width
+              wrapMode: Text.WordWrap
+              text: "dGPU " + root.dgpuLabel()
+                + (root.refresh > 0 ? "  ·  " + root.refresh + " Hz" : "")
+                + (root.brightness >= 0 ? "  ·  screen " + root.brightness + "%" : "")
+              color: root.faint
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
           }
 
           Row {
@@ -429,6 +521,49 @@ Panel {
               }
             }
           }
+
+          Column {
+            width: parent.width
+            spacing: Style.space(8)
+
+            PanelSectionHeader { text: "Battery"; foreground: root.ink }
+
+            Button {
+              width: parent.width
+              text: "Battery mode"
+              selected: root.powerMode === "battery"
+              onClicked: root.run(["power-source", root.powerMode === "battery" ? "off" : "battery"])
+            }
+
+            Text {
+              text: "Refresh rate"
+              color: root.faint
+              font.family: Style.font.family
+              font.pixelSize: Style.font.caption
+            }
+
+            Row {
+              id: refreshRow
+              readonly property real slot: Math.max(1, (width - spacing) / 2)
+              width: parent.width
+              spacing: Style.space(6)
+              Repeater {
+                model: [
+                  { key: 60, label: "60 Hz" },
+                  { key: 120, label: "120 Hz" }
+                ]
+                delegate: Button {
+                  required property var modelData
+                  width: refreshRow.slot
+                  text: modelData.label
+                  selected: root.refresh === modelData.key
+                  onClicked: root.run(["refresh", String(modelData.key)])
+                }
+              }
+            }
+          }
+
+          PanelSeparator { width: parent.width; foreground: root.ink }
 
           Column {
             width: parent.width
@@ -665,6 +800,13 @@ Panel {
               }
             }
 
+            Button {
+              width: parent.width
+              text: "Charge to 100% once"
+              visible: root.charge < 100
+              onClicked: root.run(["battery-oneshot"])
+            }
+
             Text {
               text: "Keyboard"
               color: root.faint
@@ -882,16 +1024,61 @@ Panel {
         }
       }
 
-      Rectangle {
+      Item {
+        id: scrollTrack
         visible: flick.contentHeight > flick.height + 1
-        width: Style.space(2)
-        radius: width
-        color: root.faint
+        width: Style.space(5) + 3
         anchors.right: parent.right
-        y: flick.contentHeight > flick.height
-          ? flick.contentY * (flick.height - height) / (flick.contentHeight - flick.height)
-          : 0
-        height: Math.max(Style.space(24), flick.height * flick.height / Math.max(1, flick.contentHeight))
+        anchors.top: parent.top
+        anchors.bottom: parent.bottom
+        anchors.rightMargin: Style.space(2)
+        anchors.topMargin: Style.space(2)
+        anchors.bottomMargin: Style.space(2)
+
+        Rectangle {
+          anchors.fill: parent
+          radius: width / 2
+          color: Qt.rgba(root.ink.r, root.ink.g, root.ink.b, scrollDrag.containsMouse || scrollDrag.pressed ? 0.2 : 0.12)
+        }
+
+        Rectangle {
+          id: scrollThumb
+          width: parent.width
+          radius: width / 2
+          color: scrollDrag.pressed ? root.ink : (scrollDrag.containsMouse ? root.ink : root.dim)
+          height: Math.max(Style.space(48), scrollTrack.height * flick.height / Math.max(1, flick.contentHeight))
+          y: flick.contentHeight > flick.height
+            ? flick.contentY * (scrollTrack.height - height) / (flick.contentHeight - flick.height)
+            : 0
+        }
+
+        MouseArea {
+          id: scrollDrag
+          anchors.fill: parent
+          hoverEnabled: true
+          preventStealing: true
+          cursorShape: Qt.PointingHandCursor
+          property real grabOffset: 0
+
+          function apply(mouseY) {
+            var travel = Math.max(1, scrollTrack.height - scrollThumb.height)
+            var pos = Math.max(0, Math.min(travel, mouseY - grabOffset))
+            var maxY = Math.max(0, flick.contentHeight - flick.height)
+            flick.contentY = pos / travel * maxY
+          }
+
+          onPressed: function(mouse) {
+            if (mouse.y >= scrollThumb.y && mouse.y <= scrollThumb.y + scrollThumb.height)
+              grabOffset = mouse.y - scrollThumb.y
+            else
+              grabOffset = scrollThumb.height / 2
+            apply(mouse.y)
+          }
+
+          onPositionChanged: function(mouse) {
+            if (pressed) apply(mouse.y)
+          }
+        }
       }
     }
   }
