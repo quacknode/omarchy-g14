@@ -12,12 +12,23 @@ PRESETS = os.path.join(ROOT, "presets.json")
 AUTOSTART = os.path.expanduser("~/.config/autostart/g14.desktop")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME", os.path.expanduser("~/.local/state")), "g14")
 POWER_MODE_FILE = os.path.join(STATE_DIR, "power-mode")
+PROFILE_FILE = os.path.join(STATE_DIR, "profile")
+LAST_AC_FILE = os.path.join(STATE_DIR, "last-ac")
 LAPTOP_REFRESH_MODES = (60, 120)
-# Silent on AC: quiet desk work, fans may still ramp when gaming heats the machine.
-QUIET_GAMING_LIMITS = (("spl", 33), ("sppt", 35), ("fppt", 65), ("tgp", 64), ("gboost", 24))
-# Battery auto-mode: preservative but fine for coding (bursts), not a hard crawl.
-BATTERY_LIMITS = (("spl", 30), ("sppt", 40), ("fppt", 50), ("tgp", 55), ("gboost", 5))
 BATTERY_PRESET = "Battery"
+# GA403 starting points. Slider edits are kept per profile.
+# Silent stays quiet via the fan curve, but the CPU must still ramp for UI and games.
+# Battery is its own profile: cooler sustained watts, same full slider range.
+DEFAULT_PRESETS = {
+    # Desk + gaming. Fans stay on the Silent curve; GPU can still go to the firmware ceiling.
+    "Quiet": {"spl": 40, "sppt": 60, "fppt": 80, "tgp": 65, "gboost": 25, "gtemp": 87},
+    # More sustained power for AC work and longer loads.
+    "Balanced": {"spl": 65, "sppt": 80, "fppt": 80, "tgp": 65, "gboost": 25, "gtemp": 87},
+    # Firmware ceiling.
+    "Performance": {"spl": 80, "sppt": 80, "fppt": 80, "tgp": 65, "gboost": 25, "gtemp": 87},
+    # Cooler on DC, with a short spike so the desktop stays smooth. GPU is not pinned at 0.
+    BATTERY_PRESET: {"spl": 28, "sppt": 35, "fppt": 60, "tgp": 55, "gboost": 5, "gtemp": 84},
+}
 USER_UNIT_DIR = os.path.expanduser("~/.config/systemd/user")
 
 
@@ -34,6 +45,7 @@ def autostart_entry():
         "NoDisplay=true\n"
     )
 PROFILES = ("Quiet", "Balanced", "Performance")
+LOGICAL_PROFILES = ("Quiet", "Balanced", "Performance", "Battery")
 FANS = ("cpu", "gpu", "mid")
 DEFAULT_CURVE = "20c:0,55c:0,63c:40,70c:84,77c:128,85c:176,90c:209,95c:242"
 ATTRS = {
@@ -45,6 +57,16 @@ ATTRS = {
     "gtemp": "nv_temp_target",
 }
 CPU_KEYS = ("spl", "sppt", "fppt")
+GPU_KEYS = ("tgp", "gboost", "gtemp")
+# Full slider capacity. Firmware may temporarily lock GPU attrs to 0..0 on battery.
+FULL_LIMIT_BOUNDS = {
+    "spl": (15, 80),
+    "sppt": (25, 80),
+    "fppt": (35, 80),
+    "tgp": (0, 65),
+    "gboost": (0, 25),
+    "gtemp": (75, 87),
+}
 
 
 class CmdError(Exception):
@@ -79,10 +101,12 @@ def run_ok(args):
 
 
 def ensure_tuning():
+    # asusd "profile tuning" reapplies its saved DC packs, which pin GPU watts at 0.
+    # The plugin owns the sliders, so that switch stays off.
     code, out, err = run(["asusctl", "profile", "tuning"])
     text = f"{out}\n{err}".lower()
-    if "false" in text or "disabled" in text:
-        run_ok(["asusctl", "profile", "tuning", "true"])
+    if "true" in text and "false" not in text:
+        run(["asusctl", "profile", "tuning", "false"])
 
 
 def canon(name):
@@ -91,6 +115,62 @@ def canon(name):
         if profile.lower() == key:
             return profile
     raise CmdError("unknown profile")
+
+
+def logical_canon(name):
+    key = str(name or "").strip().lower()
+    for profile in LOGICAL_PROFILES:
+        if profile.lower() == key:
+            return profile
+    raise CmdError("unknown profile")
+
+
+def preset_slot(name):
+    """Profile pack the sliders save into. Battery is its own pack."""
+    return logical_canon(name)
+
+
+def fan_profile(name):
+    """Battery shares the Silent fan curve and never writes its own."""
+    profile = logical_canon(name)
+    return "Quiet" if profile == BATTERY_PRESET else profile
+
+
+def write_state(path, text):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as handle:
+        handle.write(text)
+    os.replace(tmp, path)
+
+
+def logical_profile():
+    saved = read_text(PROFILE_FILE, "")
+    if saved in LOGICAL_PROFILES:
+        return saved
+    if read_text(POWER_MODE_FILE, "") == "battery":
+        return BATTERY_PRESET
+    try:
+        active, _, _ = read_profiles()
+        return active
+    except CmdError:
+        return "Quiet"
+
+
+def set_logical_profile(name):
+    name = logical_canon(name)
+    write_state(PROFILE_FILE, name)
+    write_state(POWER_MODE_FILE, "battery" if name == BATTERY_PRESET else "normal")
+
+
+def last_ac_profile():
+    saved = read_text(LAST_AC_FILE, "Quiet")
+    return saved if saved in PROFILES else "Quiet"
+
+
+def set_last_ac_profile(name):
+    if name in PROFILES:
+        write_state(LAST_AC_FILE, name)
 
 
 def parse_curves(text):
@@ -146,9 +226,20 @@ def parse_armoury(text):
 def limit_block(armoury, attr):
     info = armoury.get(attr, {})
     value = int(info.get("value", 0) or 0)
+    key = next((name for name, armoury_name in ATTRS.items() if armoury_name == attr), None)
+    full = FULL_LIMIT_BOUNDS.get(key)
+    if full:
+        lo, hi = full
+    else:
+        lo = int(info.get("min", value))
+        hi = int(info.get("max", value))
+        if hi <= lo:
+            hi = lo + 1
     return {
-        "min": int(info.get("min", value)),
-        "max": int(info.get("max", value)),
+        # Always expose full AC capacity so every profile's sliders stay usable,
+        # even when firmware temporarily locks or narrows ranges on battery.
+        "min": lo,
+        "max": hi,
         "value": value,
     }
 
@@ -307,14 +398,27 @@ def build_snapshot():
     active, ac, battery = read_profiles()
     armoury_text = run_ok(["asusctl", "armoury", "list"])
     armoury = parse_armoury(armoury_text)
+    limits = {key: limit_block(armoury, attr) for key, attr in ATTRS.items()}
+    logical = logical_profile()
+    saved = preset_values(logical)
+    # Show this profile's saved watts. Firmware often reports GPU 0..0 on DC;
+    # the slider range stays at full capacity either way.
+    for key, value in saved.items():
+        if key not in limits:
+            continue
+        lo, hi = FULL_LIMIT_BOUNDS.get(key, (limits[key]["min"], limits[key]["max"]))
+        limits[key]["min"] = lo
+        limits[key]["max"] = hi
+        limits[key]["value"] = int(value)
     return {
         "ok": True,
-        "profile": active,
+        "profile": logical,
+        "firmwareProfile": active,
         "acProfile": ac,
         "batteryProfile": battery,
         "ac": 1 if on_ac() else 0,
         "curves": read_curves(),
-        "limits": {key: limit_block(armoury, attr) for key, attr in ATTRS.items()},
+        "limits": limits,
         "charge": read_charge(),
         "leds": read_leds(),
         "slash": read_slash(),
@@ -322,7 +426,7 @@ def build_snapshot():
         "gpuMode": gpu_mode(armoury),
         "reboot": read_text("/sys/devices/virtual/firmware-attributes/asus-armoury/pending_reboot", "0") == "1",
         "autostart": autostart_on(),
-        "powerMode": power_mode(),
+        "powerMode": "battery" if logical == BATTERY_PRESET else "normal",
     }
 
 
@@ -364,38 +468,43 @@ def set_power_mode(mode):
     os.replace(tmp, POWER_MODE_FILE)
 
 
-def ensure_quiet_gaming_preset():
-    """Keep Silent's AC PPT as before; battery limits live under Battery only."""
+def ensure_default_presets():
+    """Seed any missing profile pack. Existing slider edits are left alone."""
     presets = load_presets()
     changed = False
-    gaming_vals = {key: value for key, value in QUIET_GAMING_LIMITS}
-    battery_vals = {key: value for key, value in BATTERY_LIMITS}
-    quiet = presets.get("Quiet")
-    if not isinstance(quiet, dict) or not quiet:
-        presets["Quiet"] = dict(gaming_vals)
-        changed = True
-    battery = presets.get(BATTERY_PRESET)
-    if not isinstance(battery, dict) or not battery:
-        presets[BATTERY_PRESET] = dict(battery_vals)
-        changed = True
-    elif any(int(battery.get(key, -1)) != battery_vals[key] for key, _ in BATTERY_LIMITS):
-        # Refresh shipped coding-friendly defaults only when the old aggressive set is present.
-        if int(battery.get("spl", -1)) <= 25 and int(battery.get("fppt", -1)) <= 35:
-            presets[BATTERY_PRESET] = dict(battery_vals)
+    for name, defaults in DEFAULT_PRESETS.items():
+        slot = presets.get(name)
+        if not isinstance(slot, dict) or not slot:
+            presets[name] = dict(defaults)
             changed = True
+            continue
+        for key, value in defaults.items():
+            if key not in slot:
+                slot[key] = value
+                changed = True
+        presets[name] = slot
     if changed:
         save_presets(presets)
     return changed
 
 
+def ensure_quiet_gaming_preset():
+    return ensure_default_presets()
+
+
 def install_power_watcher():
+    """Install a user service that polls AC online.
+
+    systemd.path + PathModified cannot watch sysfs power_supply attrs: the
+    kernel does not emit inotify MODIFY for those files, so the old path unit
+    never started g14-power.service on plug/unplug.
+    """
     os.makedirs(USER_UNIT_DIR, exist_ok=True)
-    service_src = os.path.join(ROOT, "g14-power.service")
-    path_src = os.path.join(ROOT, "g14-power.path")
-    service_dst = os.path.join(USER_UNIT_DIR, "g14-power.service")
+    oneshot_dst = os.path.join(USER_UNIT_DIR, "g14-power.service")
+    watch_dst = os.path.join(USER_UNIT_DIR, "g14-power-watch.service")
     path_dst = os.path.join(USER_UNIT_DIR, "g14-power.path")
     exe = os.path.join(ROOT, "g14.py")
-    service = (
+    oneshot = (
         "[Unit]\n"
         "Description=G14 apply AC or battery power mode\n"
         "After=graphical-session.target\n"
@@ -404,14 +513,33 @@ def install_power_watcher():
         "Type=oneshot\n"
         f"ExecStart=/usr/bin/python3 {exe} power-source auto\n"
     )
-    with open(service_dst, "w") as handle:
-        handle.write(service)
-    with open(path_src) as handle:
-        path_body = handle.read()
-    with open(path_dst, "w") as handle:
-        handle.write(path_body)
+    watch = (
+        "[Unit]\n"
+        "Description=G14 watch AC adapter and switch Silent/Battery mode\n"
+        "After=graphical-session.target\n"
+        "PartOf=graphical-session.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=simple\n"
+        "Restart=on-failure\n"
+        "RestartSec=2\n"
+        f"ExecStart=/usr/bin/python3 {exe} watch-power\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n"
+    )
+    with open(oneshot_dst, "w") as handle:
+        handle.write(oneshot)
+    with open(watch_dst, "w") as handle:
+        handle.write(watch)
     run(["systemctl", "--user", "daemon-reload"])
-    run(["systemctl", "--user", "enable", "--now", "g14-power.path"])
+    # Drop the broken inotify path unit if a previous install left it around.
+    run(["systemctl", "--user", "disable", "--now", "g14-power.path"])
+    try:
+        os.remove(path_dst)
+    except FileNotFoundError:
+        pass
+    run(["systemctl", "--user", "enable", "--now", "g14-power-watch.service"])
 
 
 def soft(fn, notes, *args):
@@ -421,15 +549,32 @@ def soft(fn, notes, *args):
         notes.append(str(exc))
 
 
-def apply_preset(profile):
+def preset_values(profile):
+    ensure_default_presets()
+    defaults = dict(DEFAULT_PRESETS.get(profile, {}))
+    values = dict(defaults)
     saved = load_presets().get(profile)
-    if not isinstance(saved, dict) or not saved:
-        return False
-    pairs = [(key, saved[key]) for key in ATTRS if key in saved]
+    if isinstance(saved, dict) and saved:
+        for key in ATTRS:
+            if key not in saved:
+                continue
+            values[key] = int(saved[key])
+    return values
+
+
+def apply_preset(profile):
+    values = preset_values(profile)
+    pairs = [(key, values[key]) for key in ATTRS if key in values]
     if not pairs:
         return False
     apply_limits(pairs, profile, remember=False)
     return True
+
+
+def range_locked(info):
+    if "min" not in info or "max" not in info:
+        return False
+    return int(info["max"]) <= int(info["min"])
 
 
 def current_limits():
@@ -451,16 +596,21 @@ def apply_limits(pairs, profile, remember=True):
     ensure_tuning()
     current = current_limits()
     ranges = current.get("_ranges", {})
+    intended = {}
     wanted = {}
     for key, value in pairs:
         if key not in ATTRS:
             raise CmdError("unknown limit")
         value = int(value)
         info = ranges.get(key, {})
-        if "min" in info:
-            value = max(int(info["min"]), value)
-        if "max" in info:
-            value = min(int(info["max"]), value)
+        intended[key] = value
+        # A locked 0..0 GPU range is temporary (dGPU asleep). Still try the write,
+        # and always remember the requested watts so the slider does not collapse.
+        if not range_locked(info):
+            if "min" in info:
+                value = max(int(info["min"]), value)
+            if "max" in info:
+                value = min(int(info["max"]), value)
         wanted[key] = value
 
     if all(key in wanted for key in CPU_KEYS):
@@ -474,24 +624,21 @@ def apply_limits(pairs, profile, remember=True):
     raised = [key for key in order_up if key in wanted and wanted[key] > current.get(key, wanted[key])]
     lowered = [key for key in order_down if key in wanted and wanted[key] < current.get(key, wanted[key])]
     for key in raised + lowered:
-        info = ranges.get(key, {})
-        # On battery the dGPU limits can report a locked 0..0 range and reject writes.
-        if key in ("tgp", "gboost", "gtemp") and "max" in info and "min" in info and int(info["max"]) <= int(info["min"]):
-            continue
         try:
             set_attr(key, wanted[key])
         except CmdError:
-            if key in ("tgp", "gboost", "gtemp"):
-                continue
-            raise
+            continue
 
     if remember:
         presets = load_presets()
         slot = presets.get(profile, {})
         if not isinstance(slot, dict):
             slot = {}
-        for key in wanted:
-            slot[key] = wanted[key]
+        for key, value in intended.items():
+            if key in FULL_LIMIT_BOUNDS:
+                lo, hi = FULL_LIMIT_BOUNDS[key]
+                value = max(lo, min(hi, value))
+            slot[key] = value
         presets[profile] = slot
         save_presets(presets)
 
@@ -502,7 +649,7 @@ def profile_enabled(profile):
 
 
 def cmd_apply(profile, fan, data):
-    profile = canon(profile)
+    profile = fan_profile(profile)
     fan = fan.lower()
     if fan not in ("cpu", "gpu", "mid"):
         raise CmdError("unknown fan")
@@ -553,7 +700,7 @@ def cmd_boot():
 
 
 def cmd_default(profile):
-    profile = canon(profile)
+    profile = fan_profile(profile)
     for fan in FANS:
         run_ok(["asusctl", "fan-curve", "--mod-profile", profile, "--fan", fan, "--data", DEFAULT_CURVE])
     run_ok(["asusctl", "fan-curve", "--mod-profile", profile, "--enable-fan-curves", "true"])
@@ -561,20 +708,71 @@ def cmd_default(profile):
 
 def cmd_enable(profile, flag):
     value = "true" if str(flag).lower() in ("1", "true", "on", "yes") else "false"
-    run_ok(["asusctl", "fan-curve", "--mod-profile", canon(profile), "--enable-fan-curves", value])
+    run_ok(["asusctl", "fan-curve", "--mod-profile", fan_profile(profile), "--enable-fan-curves", value])
+
+
+def hold_cpu_floor():
+    """Raise scaling_min_freq to AMD's lowest non-linear clock when permitted."""
+    base = "/sys/devices/system/cpu/cpufreq"
+    try:
+        policies = sorted(
+            name for name in os.listdir(base) if name.startswith("policy")
+        )
+    except OSError:
+        return
+    for name in policies:
+        policy = os.path.join(base, name)
+        floor = read_text(os.path.join(policy, "amd_pstate_lowest_nonlinear_freq"), "")
+        path = os.path.join(policy, "scaling_min_freq")
+        cur = read_text(path, "")
+        if not floor.isdigit() or not cur.isdigit():
+            continue
+        if int(cur) >= int(floor):
+            continue
+        try:
+            with open(path, "w") as handle:
+                handle.write(floor)
+        except OSError:
+            return
+
+
+def reassert_epp():
+    """Quiet's firmware default EPP is Power, which parks cores around 400 MHz."""
+    if read_text("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference", "") != "power":
+        return
+    try:
+        run_ok(["asusctl", "profile", "set", fan_profile(logical_profile())])
+    except CmdError:
+        pass
 
 
 def cmd_use(profile):
-    profile = canon(profile)
-    run_ok(["asusctl", "profile", "set", profile])
-    run_ok(["asusctl", "profile", "set", "-a" if on_ac() else "-b", profile])
-    if not on_ac() and profile == "Quiet":
-        apply_preset(BATTERY_PRESET)
-        set_power_mode("battery")
-        return
-    apply_preset(profile)
-    if power_mode() == "battery":
-        set_power_mode("normal")
+    """Select one profile. Battery is exclusive with Silent, Balanced, and Turbo."""
+    profile = logical_canon(profile)
+    notes = []
+    firmware = fan_profile(profile)
+    # Record the choice first so a later watt-limit error cannot leave the
+    # cable watcher thinking the switch already happened.
+    set_logical_profile(profile)
+    try:
+        # Always re-set, even when the name is unchanged, so EPP is pushed again.
+        # A power event puts Quiet back on EPP=power without renaming the profile.
+        run_ok(["asusctl", "profile", "set", firmware])
+    except CmdError as exc:
+        notes.append(str(exc))
+    try:
+        apply_preset(profile)
+    except CmdError as exc:
+        notes.append(str(exc))
+    # Boost stays on in every profile. Turning it off parks the CPU and makes
+    # typing stutter (a freeze, then the held key repeating).
+    soft(cmd_boost, notes, 1)
+    if profile == BATTERY_PRESET:
+        soft(cmd_leds, notes, "off")
+        soft(cmd_slash, notes, ["off"])
+        soft(cmd_slash, notes, ["show", "battery", "false"])
+    elif on_ac():
+        set_last_ac_profile(profile)
 
 
 def cmd_remember(which, profile):
@@ -783,63 +981,76 @@ def cmd_brightness(percent):
         raise CmdError(lines[-1] if lines else "brightnessctl failed")
 
 
-def battery_limit_pairs():
-    saved = load_presets().get(BATTERY_PRESET)
-    if isinstance(saved, dict) and saved:
-        pairs = [(key, saved[key]) for key in ATTRS if key in saved]
-        if pairs:
-            return pairs
-    return list(BATTERY_LIMITS)
-
-
 def cmd_power_source(which):
-    """Auto Silent-on-AC / Battery-on-DC. Preservative battery; Quiet PPT untouched."""
-    ensure_quiet_gaming_preset()
-    notes = []
+    """On unplug select Battery; on plug restore the last AC profile.
+
+    A manual profile pick stays until the cable actually changes.
+    """
     mode = which.lower()
     if mode == "auto":
         mode = "ac" if on_ac() else "battery"
-    if mode not in ("ac", "battery", "off"):
-        raise CmdError("power-source is auto, ac, battery, or off")
-
-    # Always prefer Quiet fans for both desk work and battery coding.
-    run_ok(["asusctl", "profile", "set", "Quiet"])
-    if mode != "off":
-        run_ok(["asusctl", "profile", "set", "-a" if mode == "ac" else "-b", "Quiet"])
-
     if mode == "battery":
-        apply_limits(battery_limit_pairs(), BATTERY_PRESET, remember=True)
-        set_power_mode("battery")
-        soft(cmd_boost, notes, 0)
-        soft(cmd_leds, notes, "off")
-        soft(cmd_slash, notes, ["off"])
-        soft(cmd_slash, notes, ["show", "battery", "false"])
-        soft(cmd_refresh, notes, 60)
+        cmd_use(BATTERY_PRESET)
+    elif mode in ("ac", "off"):
+        cmd_use(last_ac_profile())
     else:
-        apply_preset("Quiet")
-        set_power_mode("normal")
-        soft(cmd_boost, notes, 1)
-        soft(cmd_refresh, notes, 120)
-
+        raise CmdError("power-source is auto, ac, battery, or off")
     return ""
+
+
+def _watch_log(line):
+    try:
+        os.makedirs(STATE_DIR, exist_ok=True)
+        with open(os.path.join(STATE_DIR, "watch.log"), "a") as handle:
+            handle.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+    except OSError:
+        pass
+
+
+def cmd_watch_power():
+    """Poll AC online. sysfs does not emit inotify, so systemd.path never fired.
+
+    Switches only when the cable changes, and retries if that switch fails.
+    A manual profile pick stays until the next plug or unplug.
+    """
+    last = None
+    while True:
+        now = on_ac()
+        time.sleep(0.6)
+        hold_cpu_floor()
+        reassert_epp()
+        if on_ac() != now:
+            continue
+        if now == last:
+            continue
+        try:
+            cmd_power_source("auto")
+        except CmdError as exc:
+            _watch_log(f"ac={int(now)} failed: {exc}")
+            continue
+        last = now
+        _watch_log(f"ac={int(now)} profile={logical_profile()}")
 
 
 def cmd_optimize():
     # Manual kick of the same preservative battery mode (also used by the AC watcher).
     return cmd_power_source("battery")
 
-
 def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
         print(
             "usage: g14.py snapshot|use|remember|apply|enable|default|limits|"
-            "battery|battery-oneshot|leds|slash|boost|gpu|refresh|brightness|power-source|optimize|autostart|boot"
+            "battery|battery-oneshot|leds|slash|boost|gpu|refresh|brightness|"
+            "power-source|watch-power|optimize|autostart|boot"
         )
         return
     cmd = args[0]
     if cmd == "snapshot":
         emit()
+        return
+    if cmd == "watch-power" and len(args) == 1:
+        cmd_watch_power()
         return
     note = None
     if cmd == "use" and len(args) == 2:
@@ -854,7 +1065,7 @@ def main():
         cmd_default(args[1])
     elif cmd == "limits" and len(args) >= 4 and len(args) % 2 == 0:
         pairs = list(zip(args[2::2], args[3::2]))
-        apply_limits(pairs, canon(args[1]))
+        apply_limits(pairs, preset_slot(args[1]))
     elif cmd == "battery" and len(args) == 2:
         cmd_battery(args[1])
     elif cmd == "battery-oneshot" and len(args) == 1:

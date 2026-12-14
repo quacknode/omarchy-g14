@@ -15,10 +15,14 @@ Panel {
   readonly property color dim: Qt.rgba(ink.r, ink.g, ink.b, 0.62)
   readonly property color faint: Qt.rgba(ink.r, ink.g, ink.b, 0.42)
   readonly property var modes: [
+    { key: "Battery", label: "Battery" },
     { key: "Quiet", label: "Silent" },
     { key: "Balanced", label: "Balanced" },
     { key: "Performance", label: "Turbo" }
   ]
+  // Each profile keeps its own watts. Battery shares the Silent fan curve.
+  readonly property string powerSlot: profile
+  readonly property string fanProfile: profile === "Battery" ? "Quiet" : profile
   readonly property var fanOrder: ["cpu", "gpu", "mid"]
   readonly property bool curvesOn: !!(curveEnabled.cpu && curveEnabled.gpu && curveEnabled.mid)
   readonly property string hint: "Drag a point, or draw across the chart. The hardware keeps eight points. M4 opens this panel."
@@ -40,7 +44,7 @@ Panel {
     "Flow", "Flux", "Phantom", "Spectrum", "Hazard", "Interfacing",
     "Ramp", "GameOver", "Start", "Buzzer"
   ]
-  property var pending: null
+  property var queue: []
   property int cpu: 0
   property int igpu: 0
   property int gpuTemp: -1
@@ -78,7 +82,7 @@ Panel {
 
   function run(args) {
     if (actionProc.running) {
-      pending = args
+      queue = queue.concat([args])
       return
     }
     actionProc.command = ["python3", fileOf("g14.py")].concat(args)
@@ -86,9 +90,9 @@ Panel {
   }
 
   function pump() {
-    if (!pending) return
-    var next = pending
-    pending = null
+    if (!queue.length) return
+    var next = queue[0]
+    queue = queue.slice(1)
     Qt.callLater(function() { run(next) })
   }
 
@@ -137,11 +141,13 @@ Panel {
 
   function powerLabel() {
     var value = avgWatts >= 0 ? avgWatts : watts
+    if (ac === 1 && batStatus !== "Discharging") {
+      if (value < 0) return "AC"
+      if (batStatus === "Charging") return value.toFixed(1) + " W ↑"
+      return "AC"
+    }
     if (value < 0) return "—"
-    var text = value.toFixed(1) + " W"
-    if (batStatus === "Discharging" || batStatus === "Not charging") return text + " ↓"
-    if (batStatus === "Charging") return text + " ↑"
-    return text
+    return value.toFixed(1) + " W ↓"
   }
 
   function dgpuLabel() {
@@ -153,15 +159,10 @@ Panel {
   }
 
   function use(mode) {
-    if (!mode || (mode === profile && mode === liveProfile)) return
+    if (!mode || mode === profile) return
+    profile = mode
     liveProfile = mode
     run(["use", mode])
-  }
-
-  function pickSource(which, mode) {
-    var onThisSource = (which === "ac") === (ac === 1)
-    if (onThisSource) use(mode)
-    else run(["remember", which, mode])
   }
 
   function commitCurve(which, pts) {
@@ -170,7 +171,7 @@ Panel {
     var next = { cpu: series("cpu"), gpu: series("gpu"), mid: series("mid") }
     next[which] = pts
     curves = next
-    run(["apply", profile, which, Model.formatData(pts)])
+    run(["apply", fanProfile, which, Model.formatData(pts)])
   }
 
   function commitCpu(which, value) {
@@ -190,7 +191,7 @@ Panel {
       if (sppt > fppt) sppt = fppt
       if (spl > sppt) spl = sppt
     }
-    run(["limits", profile, "spl", String(spl), "sppt", String(sppt), "fppt", String(fppt)])
+    run(["limits", powerSlot, "spl", String(spl), "sppt", String(sppt), "fppt", String(fppt)])
   }
 
   function stepFan(direction) {
@@ -208,10 +209,7 @@ Panel {
     gpuTemp = msg.gpu === null || msg.gpu === undefined ? -1 : Number(msg.gpu)
     if (msg.fans && msg.fans.length === 3) rpms = msg.fans
     boost = Number(msg.boost) ? 1 : 0
-    var nextAc = Number(msg.ac) ? 1 : 0
-    if (acKnown && nextAc !== ac && !actionProc.running)
-      run(["power-source", nextAc === 1 ? "ac" : "battery"])
-    ac = nextAc
+    ac = Number(msg.ac) ? 1 : 0
     acKnown = true
     if (msg.capacity !== undefined) capacity = Number(msg.capacity) || 0
     if (msg.batStatus) batStatus = String(msg.batStatus)
@@ -220,9 +218,13 @@ Panel {
     if (msg.dgpu) dgpu = String(msg.dgpu)
     refresh = msg.refresh === null || msg.refresh === undefined ? 0 : Number(msg.refresh)
     brightness = msg.brightness === null || msg.brightness === undefined ? -1 : Number(msg.brightness)
-    if (msg.profile) liveProfile = msg.profile
-    if (loaded && msg.profile && msg.profile !== profile && !actionProc.running && !pending)
+    // The cable watcher writes the profile file. Follow it so the row updates
+    // without this panel also trying to switch profiles.
+    if (msg.logical && msg.logical !== profile) {
+      profile = String(msg.logical)
+      liveProfile = profile
       run(["snapshot"])
+    }
   }
 
   function ingest(raw) {
@@ -276,7 +278,8 @@ Panel {
     if (msg.powerMode) powerMode = String(msg.powerMode)
     reboot = msg.reboot === true
     if (msg.autostart !== undefined) autostart = msg.autostart === true
-    var block = msg.curves ? msg.curves[profile] : null
+    var curveKey = profile === "Battery" ? "Quiet" : profile
+    var block = msg.curves ? msg.curves[curveKey] : null
     if (block && !chart.editing) {
       var next = {}
       var flags = {}
@@ -303,7 +306,7 @@ Panel {
   implicitHeight: button.implicitHeight
 
   Timer {
-    interval: root.opened ? 2000 : 20000
+    interval: 2000
     running: true
     repeat: true
     onTriggered: root.refreshStats()
@@ -333,7 +336,7 @@ Panel {
     text: "\uDB85\uDE85"
     slotSize: Style.bar.iconSlot
     fontSize: Style.bar.iconFont
-    tooltipText: "G14  " + (root.liveProfile ? root.modeName(root.liveProfile) : "…")
+    tooltipText: "G14  " + (root.profile ? root.modeName(root.profile) : "…")
       + "  ·  " + root.powerLabel()
       + "  ·  " + root.cpu + "°  ·  "
       + root.rpms[0] + " / " + root.rpms[1] + " / " + root.rpms[2]
@@ -453,7 +456,7 @@ Panel {
               Text {
                 anchors.right: parent.right
                 anchors.baseline: titleText.baseline
-                text: root.modeName(root.liveProfile)
+                text: root.modeName(root.profile)
                 color: root.dim
                 font.family: Style.font.family
                 font.pixelSize: Style.font.caption
@@ -507,7 +510,7 @@ Panel {
 
           Row {
             id: modeRow
-            readonly property real slot: Math.max(1, (width - spacing * 2) / 3)
+            readonly property real slot: Math.max(1, (width - spacing * 3) / 4)
             width: parent.width
             spacing: Style.space(6)
             Repeater {
@@ -516,7 +519,9 @@ Panel {
                 required property var modelData
                 width: modeRow.slot
                 text: modelData.label
-                selected: modelData.key === root.liveProfile
+                fontSize: Style.font.caption
+                horizontalPadding: Style.space(4)
+                selected: modelData.key === root.profile
                 onClicked: root.use(modelData.key)
               }
             }
@@ -526,14 +531,7 @@ Panel {
             width: parent.width
             spacing: Style.space(8)
 
-            PanelSectionHeader { text: "Battery"; foreground: root.ink }
-
-            Button {
-              width: parent.width
-              text: "Battery mode"
-              selected: root.powerMode === "battery"
-              onClicked: root.run(["power-source", root.powerMode === "battery" ? "off" : "battery"])
-            }
+            PanelSectionHeader { text: "Display"; foreground: root.ink }
 
             Text {
               text: "Refresh rate"
@@ -558,67 +556,6 @@ Panel {
                   text: modelData.label
                   selected: root.refresh === modelData.key
                   onClicked: root.run(["refresh", String(modelData.key)])
-                }
-              }
-            }
-          }
-
-          PanelSeparator { width: parent.width; foreground: root.ink }
-
-          Column {
-            width: parent.width
-            spacing: Style.space(6)
-
-            Row {
-              id: acRow
-              readonly property real slot: Math.max(1, (width - Style.space(92) - spacing * 3) / 3)
-              width: parent.width
-              spacing: Style.space(6)
-              Text {
-                width: Style.space(92)
-                text: "Plugged in"
-                color: root.faint
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-              }
-              Repeater {
-                model: root.modes
-                delegate: Button {
-                  required property var modelData
-                  width: acRow.slot
-                  text: modelData.label
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(6)
-                  verticalPadding: Style.space(3)
-                  selected: modelData.key === root.acProfile
-                  onClicked: root.pickSource("ac", modelData.key)
-                }
-              }
-            }
-
-            Row {
-              id: batteryRow
-              readonly property real slot: Math.max(1, (width - Style.space(92) - spacing * 3) / 3)
-              width: parent.width
-              spacing: Style.space(6)
-              Text {
-                width: Style.space(92)
-                text: "On battery"
-                color: root.faint
-                font.family: Style.font.family
-                font.pixelSize: Style.font.caption
-              }
-              Repeater {
-                model: root.modes
-                delegate: Button {
-                  required property var modelData
-                  width: batteryRow.slot
-                  text: modelData.label
-                  fontSize: Style.font.caption
-                  horizontalPadding: Style.space(6)
-                  verticalPadding: Style.space(3)
-                  selected: modelData.key === root.batteryProfile
-                  onClicked: root.pickSource("battery", modelData.key)
                 }
               }
             }
@@ -673,11 +610,13 @@ Panel {
               text: {
                 var pts = root.series(root.fan)
                 var temp = root.tempFor(root.fan)
-                if (!pts.length) return "Reading the curve stored for " + root.modeName(root.profile) + "…"
+                if (!pts.length) return "Reading the curve stored for " + root.modeName(root.fanProfile) + "…"
                 if (chart.hoverIndex >= 0) return chart.pointText(chart.hoverIndex)
                 var duty = Model.percent(Model.dutyAt(pts, temp))
                 var line = Math.round(temp) + "° commands " + duty
-                  + "% on the " + root.modeName(root.profile) + " curve"
+                  + "% on the " + root.modeName(root.fanProfile) + " curve"
+                if (root.profile === "Battery")
+                  line += ". Battery uses the Silent curve"
                 var rpm = root.rpmFor(root.fan)
                 if (root.curvesOn && duty === 0 && rpm >= 1200)
                   line += ". Firmware is overriding this fan at " + rpm + " rpm"
@@ -688,21 +627,24 @@ Panel {
             Toggle {
               width: parent.width
               label: "Use these curves"
-              description: root.curvesOn
-                ? "Running while " + root.modeName(root.profile) + " is the active mode."
-                : "Saved for " + root.modeName(root.profile) + ". The BIOS curve is still running."
+              description: root.profile === "Battery"
+                ? "Battery uses the Silent fan curve, unchanged."
+                : (root.curvesOn
+                  ? "Running while " + root.modeName(root.profile) + " is the active mode."
+                  : "Saved for " + root.modeName(root.profile) + ". The BIOS curve is still running.")
               checked: root.curvesOn
               foreground: root.ink
               onClicked: {
                 var next = !root.curvesOn
                 root.curveEnabled = { cpu: next, gpu: next, mid: next }
-                root.run(["enable", root.profile, next ? "true" : "false"])
+                root.run(["enable", root.fanProfile, next ? "true" : "false"])
               }
             }
 
             Button {
-              text: "Reset " + root.modeName(root.profile) + " curves"
-              onClicked: root.run(["default", root.profile])
+              text: "Reset " + root.modeName(root.fanProfile) + " curves"
+              visible: root.profile !== "Battery"
+              onClicked: root.run(["default", root.fanProfile])
             }
           }
 
@@ -718,51 +660,51 @@ Panel {
             PowerLimit {
               width: parent.width
               title: "CPU sustained"
-              from: root.limitBound("spl", "min", 15)
-              to: root.limitBound("spl", "max", 80)
+              from: 15
+              to: 80
               number: root.limitValue("spl")
               onCommit: function(v) { root.commitCpu("spl", v) }
             }
             PowerLimit {
               width: parent.width
               title: "CPU boost"
-              from: root.limitBound("sppt", "min", 25)
-              to: root.limitBound("sppt", "max", 80)
+              from: 25
+              to: 80
               number: root.limitValue("sppt")
               onCommit: function(v) { root.commitCpu("sppt", v) }
             }
             PowerLimit {
               width: parent.width
               title: "CPU spike"
-              from: root.limitBound("fppt", "min", 35)
-              to: root.limitBound("fppt", "max", 80)
+              from: 35
+              to: 80
               number: root.limitValue("fppt")
               onCommit: function(v) { root.commitCpu("fppt", v) }
             }
             PowerLimit {
               width: parent.width
               title: "GPU power"
-              from: root.limitBound("tgp", "min", 55)
-              to: root.limitBound("tgp", "max", 65)
+              from: 0
+              to: 65
               number: root.limitValue("tgp")
-              onCommit: function(v) { root.run(["limits", root.profile, "tgp", String(v)]) }
+              onCommit: function(v) { root.run(["limits", root.powerSlot, "tgp", String(v)]) }
             }
             PowerLimit {
               width: parent.width
               title: "GPU dynamic boost"
-              from: root.limitBound("gboost", "min", 5)
-              to: root.limitBound("gboost", "max", 25)
+              from: 0
+              to: 25
               number: root.limitValue("gboost")
-              onCommit: function(v) { root.run(["limits", root.profile, "gboost", String(v)]) }
+              onCommit: function(v) { root.run(["limits", root.powerSlot, "gboost", String(v)]) }
             }
             PowerLimit {
               width: parent.width
               title: "GPU temperature limit"
               unit: "°"
-              from: root.limitBound("gtemp", "min", 75)
-              to: root.limitBound("gtemp", "max", 87)
+              from: 75
+              to: 87
               number: root.limitValue("gtemp")
-              onCommit: function(v) { root.run(["limits", root.profile, "gtemp", String(v)]) }
+              onCommit: function(v) { root.run(["limits", root.powerSlot, "gtemp", String(v)]) }
             }
           }
 
@@ -1086,6 +1028,10 @@ Panel {
   function limitBound(key, edge, fallback) {
     var row = limits[key]
     if (!row || row[edge] === undefined) return fallback
+    var min = Number(row.min)
+    var max = Number(row.max)
+    // Firmware can lock dGPU to 0..0 on battery — keep the full-capacity fallback.
+    if (!(max > min)) return fallback
     return Number(row[edge])
   }
 }

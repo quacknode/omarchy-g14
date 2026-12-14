@@ -4,7 +4,9 @@ Needs [asusctl](https://gitlab.com/asus-linux/asusctl). Written for the GA403, w
 
 Matches your system theme. The panel shows discharge/charge watts like G-Helper.
 
-**Silent on AC** stays your quiet day-to-day profile (fans can still ramp when gaming heats up). **Battery mode** auto-applies on unplug: Quiet fans, coding-friendly PPT (30/40/50), boost off, lights down, 60 Hz — without rewriting Silent’s AC limits. Plug back in to return to Silent at 120 Hz. The Battery mode button turns that mode on or off.
+**Silent, Balanced, Turbo, and Battery** are separate profiles. Each has its own power limits. Dragging a slider saves that profile only, and every slider still runs to the firmware maximum (GPU is not pinned at 0). Silent is the everyday AC profile: the fan curve stays quiet at the desk, and the GPU limit stays at the ceiling so a game can use it. Balanced and Turbo raise sustained CPU power for AC. Battery is the unplug profile: lower sustained watts, lights off, boost left on so the desktop stays smooth. Unplug selects Battery; plug restores the last AC profile. A manual pick stays until the cable changes. Battery uses the Silent fan curve and does not rewrite it.
+
+`g14-power-watch.service` polls `/sys/class/power_supply/ACAD/online` because sysfs does not wake systemd.path. Silent's CPU energy preference must not be `Power` — that parks clocks around 400 MHz and makes typing stutter. asusd should leave profile switching to this plugin (`change_platform_profile_on_ac` / `_on_battery` false) so a click is not immediately undone.
 
 **Charge to 100% once** charges past the saved limit for a single charge, then leaves that limit in place.
 

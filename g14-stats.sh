@@ -143,9 +143,15 @@ avg_json=${avg_watts:-null}
 [ -z "$watts_json" ] && watts_json=null
 [ -z "$avg_json" ] && avg_json=null
 
-printf '{"ok":true,"cpu":%s,"igpu":%s,"gpu":%s,"fans":[%s,%s,%s],"boost":%s,"ac":%s,"profile":"%s","capacity":%s,"batStatus":"%s","watts":%s,"avgWatts":%s,"dgpu":"%s","refresh":%s,"brightness":%s}\n' \
+logical=$(cat "$state_dir/profile" 2>/dev/null || true)
+case "$logical" in
+  Quiet|Balanced|Performance|Battery) ;;
+  *) logical=$profile ;;
+esac
+
+printf '{"ok":true,"cpu":%s,"igpu":%s,"gpu":%s,"fans":[%s,%s,%s],"boost":%s,"ac":%s,"profile":"%s","logical":"%s","capacity":%s,"batStatus":"%s","watts":%s,"avgWatts":%s,"dgpu":"%s","refresh":%s,"brightness":%s}\n' \
   "${cpu:-0}" "${igpu:-0}" "$nvjson" \
   "${cpu_rpm:-0}" "${gpu_rpm:-0}" "${mid_rpm:-0}" \
-  "${boost:-1}" "${ac:-0}" "$profile" \
+  "${boost:-1}" "${ac:-0}" "$profile" "$logical" \
   "${capacity:-0}" "$bat_status" "$watts_json" "$avg_json" \
   "$dgpu" "$refresh" "${brightness:-null}"

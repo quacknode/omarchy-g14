@@ -1,0 +1,13 @@
+[Unit]
+Description=G14 watch AC adapter and switch Silent/Battery mode
+After=graphical-session.target
+PartOf=graphical-session.target
+
+[Service]
+Type=simple
+Restart=on-failure
+RestartSec=2
+ExecStart=/usr/bin/python3 %h/.config/omarchy/plugins/io.github.quacknode.g14/g14.py watch-power
+
+[Install]
+WantedBy=default.target

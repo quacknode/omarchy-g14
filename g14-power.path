@@ -1,9 +1,0 @@
-[Unit]
-Description=G14 watch AC adapter for battery/Silent auto switch
-
-[Path]
-PathModified=/sys/class/power_supply/ACAD/online
-Unit=g14-power.service
-
-[Install]
-WantedBy=default.target
