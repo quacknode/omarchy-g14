@@ -5,6 +5,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 import time
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
@@ -74,8 +75,14 @@ class CmdError(Exception):
 
 
 def run(args):
-    proc = subprocess.run(args, text=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    return proc.returncode, proc.stdout, proc.stderr
+    # asusctl aborts if it is still printing when its stdout pipe loses the
+    # reader. Login builds this panel twice and kills the spare mid-command.
+    # A temp file has no reader to hang up, so that write finishes instead.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        proc = subprocess.run(args, stdout=out, stderr=err)
+        out.seek(0)
+        err.seek(0)
+        return proc.returncode, out.read().decode(errors="replace"), err.read().decode(errors="replace")
 
 
 def clean(text):

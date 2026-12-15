@@ -297,7 +297,17 @@ Panel {
 
   Component.onCompleted: {
     refreshStats()
-    run(["snapshot"])
+    // The shell registers this panel twice at login and destroys the spare
+    // a few seconds later. Snapshot talks to asusctl; starting it now means
+    // that kill closes the pipe while asusctl is still printing.
+    snapshotWarmup.start()
+  }
+
+  Timer {
+    id: snapshotWarmup
+    interval: 8000
+    repeat: false
+    onTriggered: root.run(["snapshot"])
   }
 
   onOpenedChanged: if (opened) refreshStats()
